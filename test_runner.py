@@ -340,7 +340,7 @@ def locate_main_py():
 
 
 def start_user_server(resolver_arg="127.0.0.1:5354"):
-    """Start the user's DNS server as a subprocess with --resolver."""
+    """Start the user's DNS server as a subprocess with --resolver and wait until it is ready."""
     target_py = locate_main_py()
     cmd = [sys.executable, "-u", target_py, "--resolver", resolver_arg]
     cwd = os.path.dirname(os.path.dirname(target_py))
@@ -351,7 +351,24 @@ def start_user_server(resolver_arg="127.0.0.1:5354"):
         stderr=subprocess.PIPE,
         text=True
     )
-    time.sleep(0.4) # Give the server a moment to bind UDP port 2053
+    # Wait until the server is actually listening and responding (like CodeCrafters retryUDPCommunicationUntilSuccess)
+    ping = build_dns_query(1, DEFAULT_DOMAIN, qtype=1)
+    ready = False
+    for _ in range(15):
+        if proc.poll() is not None:
+            break
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.settimeout(0.3)
+                s.sendto(ping, SERVER_ADDR)
+                s.recvfrom(512)
+                ready = True
+                break
+        except Exception:
+            time.sleep(0.15)
+
+    if not ready and proc.poll() is not None:
+        raise RuntimeError("Program terminated early. A DNS server is expected to be a long-running process.")
     return proc, " ".join(cmd)
 
 
@@ -367,15 +384,31 @@ def terminate_server(proc):
     stdout, stderr = proc.communicate()
     return stdout, stderr, proc.returncode
 
-# ----------------- Client UDP Exchange -----------------
 
 def send_udp_query(data: bytes, timeout=2.0) -> bytes:
-    """Send raw UDP bytes to 127.0.0.1:2053 and return response."""
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-        s.settimeout(timeout)
-        s.sendto(data, SERVER_ADDR)
-        resp, _ = s.recvfrom(2048)
-        return resp
+    """Send raw UDP bytes to 127.0.0.1:2053 and return response with retry on transient startup error."""
+    last_err = None
+    start_t = time.time()
+    while time.time() - start_t < timeout:
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                # On Windows, ignore previous ICMP port unreachable errors if any
+                if hasattr(socket, "SIO_UDP_CONNRESET"):
+                    try:
+                        s.ioctl(socket.SIO_UDP_CONNRESET, False)
+                    except Exception:
+                        pass
+                s.settimeout(1.0)
+                s.sendto(data, SERVER_ADDR)
+                resp, _ = s.recvfrom(2048)
+                return resp
+        except (ConnectionResetError, socket.timeout) as e:
+            last_err = e
+            time.sleep(0.2)
+        except Exception as e:
+            last_err = e
+            time.sleep(0.2)
+    raise last_err
 
 # ----------------- Challenge Stages Definition -----------------
 
